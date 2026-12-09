@@ -1,0 +1,27 @@
+{
+  "name": "@zaprelay/mcp-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "client:send": "node scripts/mcp-client.mjs send",
+    "client:tools": "node scripts/mcp-client.mjs tools",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev --config wrangler.dev.jsonc",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.1",
+    "@modelcontextprotocol/server": "2.5.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261207.1",
+    "@modelcontextprotocol/client": "2.5.0",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2",
+    "wrangler": "4.172.1"
+  }
+}

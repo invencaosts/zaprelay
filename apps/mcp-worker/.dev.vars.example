@@ -1,0 +1,5 @@
+EVOLUTION_API_KEY="troque-por-uma-chave-local-forte"
+WHATSAPP_TARGET_NUMBER="5571999999999"
+DEV_BEARER_TOKEN="troque-por-um-token-local-forte"
+ADMIN_EMAIL="voce@example.com"
+ADMIN_PASSWORD="nao-usado-no-modo-local"
