@@ -3,7 +3,7 @@
 <h1 align="center">ZapRelay</h1>
 
 <p align="center">
-A private MCP server that lets ChatGPT send messages to its owner's WhatsApp through Evolution API.
+A private MCP server that lets ChatGPT send messages to its owner's WhatsApp using Baileys.
 </p>
 
 <p align="center">
@@ -16,131 +16,121 @@ A private MCP server that lets ChatGPT send messages to its owner's WhatsApp thr
 
 ## 📖 Project
 
-**ZapRelay** connects ChatGPT to WhatsApp through an MCP tool named `enviar_whatsapp`. The tool accepts only the message text: the recipient is fixed in the configuration and cannot be changed by the model.
+**ZapRelay** connects ChatGPT to the owner's WhatsApp through the
+`enviar_whatsapp` MCP tool. The tool accepts only message text. The recipient is
+fixed in the backend and cannot be selected by the model.
 
-The project includes:
+This version talks to Baileys directly, removing Evolution API, PostgreSQL, and
+Redis. The WhatsApp session is encrypted before it reaches a local volume or
+Cloudflare R2.
 
-- a TypeScript MCP server for Cloudflare Workers;
-- OAuth 2.1 for private authorization from ChatGPT;
-- Evolution API 2.3.8, PostgreSQL, and Redis in Docker Compose for development;
-- a container and deployment guide for running Evolution on Google Cloud Run;
-- scripts for environment setup, instance connection, and delivery testing;
-- automated tests that never send real messages.
+- TypeScript MCP with OAuth 2.1 on Cloudflare Workers;
+- Node.js/Baileys WhatsApp service on Google Cloud Run;
+- AES-256-GCM encrypted session snapshots;
+- lease and conditional writes to prevent concurrent writers;
+- single delivery attempt when the result may be ambiguous;
+- recipient configured only in the backend.
 
 ## 🏗️ Architecture
 
 ```text
-ChatGPT
-   │ OAuth 2.1 + MCP Streamable HTTP
-   ▼
-Cloudflare Worker
-   │ HTTPS + API key
-   ▼
-Evolution API on Google Cloud Run
-   │
-   ▼
-Owner's WhatsApp
+ChatGPT ──OAuth/MCP──► Cloudflare Worker
+                              │ text + Bearer token
+                              ▼
+                      Baileys on Cloud Run ──► WhatsApp
+                              │
+                              └── encrypted session ──► Cloudflare R2
 ```
 
-The monorepo is organized as follows:
+See [docs/arquitetura.md](docs/arquitetura.md) for implementation details. The
+previous Evolution-based stack is kept under `infra/legacy` as a reference;
+this migration does not remove its local containers or volumes.
 
-- `apps/mcp-worker`: MCP server for Cloudflare Workers;
-- `compose.yaml`: local environment with Evolution, PostgreSQL, and Redis;
-- `infra/cloud-run`: image and reference configuration for Cloud Run;
-- `scripts`: secure initialization and instance connection;
-- `docs`: architecture and the complete deployment guide.
+## ✅ Local requirements
 
-See [docs/arquitetura.md](docs/arquitetura.md) for more details. That document is currently available in Portuguese.
-
-## ✅ Local prerequisites
-
-- Node.js 24 LTS (recommended; the tooling requires at least 22.12);
+- Node.js 24 LTS;
 - Docker with Compose;
-- a WhatsApp account that can scan the connection QR Code.
+- a WhatsApp account able to scan a linked-device QR code.
 
 ## 🧪 Local testing
 
-Install the dependencies and generate local files with random secrets:
+Install dependencies and update local environment files without overwriting
+existing values:
 
 ```bash
 npm install
 npm run env:init
 ```
 
-Edit `.env` and set your number in `WHATSAPP_TARGET_NUMBER`, using country code, area code, and number with digits only, for example `5571999999999`. Set the same value in `apps/mcp-worker/.dev.vars`. The setup script creates this file and copies the Evolution key to it.
+Edit `.env` and verify `WHATSAPP_TARGET_NUMBER`, using country code, area code,
+and number with digits only. The new service requires new pairing; the
+Evolution session is not copied automatically.
 
-Start Evolution and create the instance:
-
-```bash
-npm run evolution:up
-docker compose ps
-npm run evolution:setup
-```
-
-The command saves the QR Code to `.local/whatsapp-qr.png`. In WhatsApp, open **Linked devices → Link a device** and scan the file. Check the connection state until it becomes `open`:
+Start the service on local port `8090`:
 
 ```bash
-npm run evolution:status
+npm run whatsapp:up
+npm run whatsapp:status
+npm run whatsapp:connect
 ```
 
-If the QR Code expires, generate another one with:
+If the port is busy, change `WHATSAPP_HTTP_PORT` in `.env` and set
+`WHATSAPP_API_URL` in `apps/mcp-worker/.dev.vars` to the same port.
 
-```bash
-npm run evolution:connect
-```
+The last command keeps the connection open and saves the QR code to
+`.local/whatsapp-qr.png`. Scan it from **WhatsApp → Linked devices → Link a
+device**, then confirm that the state is connected.
 
-Start the MCP server in another terminal:
+Start the MCP in another terminal:
 
 ```bash
 npm run dev:mcp
-```
-
-The local endpoint is `http://localhost:8787/mcp`. The bundled client reads `DEV_BEARER_TOKEN` from `apps/mcp-worker/.dev.vars` without displaying it. List the tool without sending a message:
-
-```bash
 npm run mcp:tools
 ```
 
-After confirming that the configured number is yours, send a real test message:
+After pairing, make an explicit real delivery with:
 
 ```bash
 npm run mcp:send -- "ZapRelay test"
 ```
 
-Run the automated checks:
+Automated tests do not send real messages:
 
 ```bash
 npm run check
 npm run build
 ```
 
-To follow logs or stop the containers:
+Stop the service without deleting its session:
 
 ```bash
-npm run evolution:logs
-npm run evolution:down
+npm run whatsapp:down
 ```
 
-`docker compose down` preserves the volumes. Running `docker compose down --volumes` deletes the database, cache, and session, requiring WhatsApp to be linked again.
+Do not run `docker compose down --volumes` if you want to preserve local pairing.
 
 ## 🚀 Deployment
 
-In production, the MCP Worker runs on Cloudflare while Evolution runs on Google Cloud Run with external PostgreSQL, Redis, and session storage.
+Follow [docs/deploy.md](docs/deploy.md). In production:
 
-The complete step-by-step guide is available in [docs/deploy.md](docs/deploy.md). Container-specific reference material is available in [infra/cloud-run/README.md](infra/cloud-run/README.md).
+- the Baileys service scales to zero on Cloud Run;
+- its encrypted snapshot is stored in R2;
+- the MCP runs on a Cloudflare Worker with OAuth;
+- keys, recipient, and R2 credentials stay in secrets outside Git.
 
-Cloud Run and the supporting services require billing to be enabled. Free quotas may cover a low-volume workload, but they do not guarantee a zero bill. Before considering the environment reliable, verify that the WhatsApp session survives scale-to-zero and reconnects without a new QR Code.
+Validate reconnection after Cloud Run scales to zero before relying on the
+service. Cloud Run, R2, and Workers have separate pricing and allowances; this
+repository does not promise zero cost.
 
 ## 🔐 Security and limitations
 
-- `.env`, `.dev.vars`, QR Codes, and keys are excluded from version control;
-- the tool does not accept a different recipient number;
-- the remote MCP server uses OAuth 2.1 and restricts access to the configured owner;
-- an ambiguous delivery result is never retried automatically, preventing duplicates;
-- the integration uses WhatsApp Web through Evolution/Baileys and may require reconnection;
-- this integration does not use the official WhatsApp API;
-- in production, protect `POST /authorize` with Cloudflare rate limiting and use a long, random, unique administrator password.
+- `.env`, `.dev.vars`, QR codes, and snapshots are ignored by Git;
+- the session encryption key is never stored in R2;
+- the delivery endpoint does not accept a recipient;
+- the Worker never automatically retries an uncertain POST;
+- production OAuth login should be rate limited;
+- Baileys uses WhatsApp Web and is not Meta's official API.
 
 ---
 
-Developed by [Guilherme da Invenção](https://github.com/invencaosts).
+Developed by [Guilherme Santos](https://github.com/invencaosts).

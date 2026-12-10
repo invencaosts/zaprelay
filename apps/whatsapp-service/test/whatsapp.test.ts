@@ -1,0 +1,134 @@
+import { EventEmitter } from "node:events";
+import { describe, expect, it, vi } from "vitest";
+import type { AppConfig } from "../src/config.js";
+import { SessionLease, sessionStatus } from "../src/lease.js";
+import { SendResultUnknownError, SessionLoggedOutError } from "../src/types.js";
+import { WhatsAppService, type SocketLike } from "../src/whatsapp.js";
+import { encryptionKey, MemoryRepository } from "./helpers.js";
+
+function config(repository: MemoryRepository): AppConfig {
+  return {
+    port: 0, apiKey: "secret", targetNumber: "5571999999999", encryptionKey,
+    leaseTtlMs: 120_000, renewIntervalMs: 30_000, connectTimeoutMs: 30_000,
+    pairTimeoutMs: 30_000, repository,
+  };
+}
+
+async function paired(repository: MemoryRepository): Promise<void> {
+  const lease = await SessionLease.acquire(repository, encryptionKey, 120_000);
+  await lease.updateCreds({ registered: true });
+  await lease.release();
+}
+
+function socketThat(
+  emissions: Array<[string, unknown]>,
+  sendMessage: any = vi.fn(async () => ({})),
+  disconnect: any = vi.fn(async () => undefined),
+): SocketLike {
+  const emitter = new EventEmitter();
+  queueMicrotask(() => {
+    for (const [event, value] of emissions) emitter.emit(event, value);
+  });
+  return {
+    ev: emitter as unknown as SocketLike["ev"],
+    sendMessage: sendMessage as unknown as SocketLike["sendMessage"],
+    disconnect,
+  };
+}
+
+describe("WhatsAppService", () => {
+  it("envia uma única vez somente para o destino fixo", async () => {
+    const repository = new MemoryRepository();
+    await paired(repository);
+    const sendMessage = vi.fn(async () => ({}));
+    const service = new WhatsAppService(config(repository), () => socketThat([
+      ["connection.update", { connection: "open" }],
+    ], sendMessage));
+
+    await service.sendText("lembrete");
+    expect(sendMessage).toHaveBeenCalledOnce();
+    expect(sendMessage).toHaveBeenCalledWith("5571999999999@s.whatsapp.net", { text: "lembrete" });
+  });
+
+  it("marca logout e exige pareamento explícito antes de reutilizar a sessão", async () => {
+    const repository = new MemoryRepository();
+    await paired(repository);
+    const loggedOut = Object.assign(new Error("logged out"), { output: { statusCode: 401 } });
+    const service = new WhatsAppService(config(repository), () => socketThat([
+      ["connection.update", { connection: "close", lastDisconnect: { error: loggedOut, date: new Date() } }],
+    ]));
+
+    await expect(service.sendText("teste")).rejects.toBeInstanceOf(SessionLoggedOutError);
+    await expect(sessionStatus(repository, encryptionKey)).resolves.toMatchObject({ paired: false });
+
+    const qrs: string[] = [];
+    const reconnect = new WhatsAppService(config(repository), () => socketThat([
+      ["connection.update", { qr: "new-qr" }],
+      ["creds.update", { registered: true }],
+      ["connection.update", { connection: "open" }],
+    ]));
+    await reconnect.connect((qr) => qrs.push(qr));
+    expect(qrs).toEqual(["new-qr"]);
+    await expect(sessionStatus(repository, encryptionKey)).resolves.toMatchObject({ paired: true });
+  });
+
+  it("recria o socket quando o WhatsApp exige restart após parear", async () => {
+    const repository = new MemoryRepository();
+    const restart = Object.assign(new Error("restart"), { output: { statusCode: 515 } });
+    let calls = 0;
+    const service = new WhatsAppService(config(repository), () => {
+      calls += 1;
+      return calls === 1
+        ? socketThat([["connection.update", { qr: "qr" }], ["connection.update", {
+            connection: "close", lastDisconnect: { error: restart, date: new Date() },
+          }]])
+        : socketThat([["creds.update", { registered: true }], ["connection.update", { connection: "open" }]]);
+    });
+    await service.connect(() => undefined);
+    expect(calls).toBe(2);
+    await expect(sessionStatus(repository, encryptionKey)).resolves.toMatchObject({ paired: true });
+  });
+
+  it("interrompe envio pendente sem tentar novamente", async () => {
+    const repository = new MemoryRepository();
+    await paired(repository);
+    const sendMessage = vi.fn(() => new Promise(() => undefined));
+    const disconnect = vi.fn(async () => { throw new Error("transport already closed"); });
+    const service = new WhatsAppService(config(repository), () => socketThat([
+      ["connection.update", { connection: "open" }],
+    ], sendMessage, disconnect));
+    const controller = new AbortController();
+    const sending = service.sendText("teste", controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort();
+    await expect(sending).rejects.toThrow("incerto");
+    expect(sendMessage).toHaveBeenCalledOnce();
+  });
+
+  it("classifica rejeição do POST e falha posterior de persistência como resultado incerto", async () => {
+    const rejectedRepository = new MemoryRepository();
+    await paired(rejectedRepository);
+    const rejectedSend = vi.fn(async () => { throw new Error("connection reset"); });
+    const rejectedService = new WhatsAppService(config(rejectedRepository), () => socketThat([
+      ["connection.update", { connection: "open" }],
+    ], rejectedSend));
+    await expect(rejectedService.sendText("teste")).rejects.toBeInstanceOf(SendResultUnknownError);
+    expect(rejectedSend).toHaveBeenCalledOnce();
+
+    const persistenceRepository = new MemoryRepository();
+    await paired(persistenceRepository);
+    let persistLease: SessionLease;
+    const sent = vi.fn(async () => {
+      const pending = persistLease.updateCreds({ platform: "after-send" });
+      persistenceRepository.failWrites = true;
+      void pending.catch(() => undefined);
+      return {};
+    });
+    const persistenceService = new WhatsAppService(config(persistenceRepository), (lease) => {
+      persistLease = lease;
+      return socketThat([["connection.update", { connection: "open" }]], sent);
+    });
+    await expect(persistenceService.sendText("teste")).rejects.toBeInstanceOf(SendResultUnknownError);
+    expect(sent).toHaveBeenCalledOnce();
+  });
+});

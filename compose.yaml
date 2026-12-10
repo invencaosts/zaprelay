@@ -1,88 +1,36 @@
-name: zaprelay
+name: zaprelay-baileys
 
 services:
-  postgres:
-    image: postgres:16.6-alpine
+  whatsapp:
+    build:
+      context: .
+      dockerfile: infra/cloud-run/Dockerfile
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:?execute node scripts/init-env.mjs}
-      POSTGRES_USER: ${POSTGRES_USER:?execute node scripts/init-env.mjs}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?execute node scripts/init-env.mjs}
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
-      interval: 5s
-      timeout: 5s
-      retries: 12
-      start_period: 10s
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    networks: [backend]
-
-  redis:
-    image: redis:7.4.2-alpine
-    restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 12
-    volumes:
-      - redis_data:/data
-    networks: [backend]
-
-  evolution:
-    image: evoapicloud/evolution-api:v2.3.8
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    environment:
-      SERVER_TYPE: http
-      SERVER_PORT: "8080"
-      SERVER_URL: ${SERVER_URL:-http://127.0.0.1:8080}
-      CORS_ORIGIN: "*"
-      CORS_METHODS: GET,POST,PUT,DELETE
-      CORS_CREDENTIALS: "true"
-      LOG_LEVEL: ERROR,WARN,INFO
-      LOG_COLOR: "true"
-      LOG_BAILEYS: error
-      DATABASE_ENABLED: "true"
-      DATABASE_PROVIDER: postgresql
-      DATABASE_CONNECTION_URI: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
-      DATABASE_CONNECTION_CLIENT_NAME: zaprelay
-      DATABASE_SAVE_DATA_INSTANCE: "true"
-      DATABASE_SAVE_DATA_NEW_MESSAGE: "true"
-      DATABASE_SAVE_MESSAGE_UPDATE: "true"
-      DATABASE_SAVE_DATA_CONTACTS: "true"
-      DATABASE_SAVE_DATA_CHATS: "true"
-      CACHE_REDIS_ENABLED: "true"
-      CACHE_REDIS_URI: redis://redis:6379/6
-      CACHE_REDIS_PREFIX_KEY: zaprelay
-      CACHE_REDIS_SAVE_INSTANCES: "true"
-      CACHE_LOCAL_ENABLED: "false"
-      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY:?execute node scripts/init-env.mjs}
+      PORT: "8080"
+      WHATSAPP_API_KEY: ${WHATSAPP_API_KEY:?execute npm run env:init}
+      WHATSAPP_TARGET_NUMBER: ${WHATSAPP_TARGET_NUMBER:?execute npm run env:init}
+      SESSION_ENCRYPTION_KEY: ${SESSION_ENCRYPTION_KEY:?execute npm run env:init}
+      WHATSAPP_CONNECT_TIMEOUT_MS: ${WHATSAPP_CONNECT_TIMEOUT_MS:-90000}
+      WHATSAPP_PAIR_TIMEOUT_MS: ${WHATSAPP_PAIR_TIMEOUT_MS:-180000}
+      SESSION_LEASE_TTL_MS: ${SESSION_LEASE_TTL_MS:-120000}
+      SESSION_RENEW_INTERVAL_MS: ${SESSION_RENEW_INTERVAL_MS:-30000}
+      SESSION_STORAGE: file
+      SESSION_FILE: /data/session.json
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${WHATSAPP_HTTP_PORT:-8090}:8080"
+    volumes:
+      - whatsapp_state:/data
     healthcheck:
       test:
-        - CMD-SHELL
-        - >-
-          node -e "fetch('http://127.0.0.1:8080').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))
       interval: 10s
       timeout: 5s
-      retries: 18
-      start_period: 30s
-    volumes:
-      - evolution_instances:/evolution/instances
-    networks: [backend]
-
-networks:
-  backend:
+      retries: 12
+      start_period: 20s
 
 volumes:
-  postgres_data:
-  redis_data:
-  evolution_instances:
+  whatsapp_state:

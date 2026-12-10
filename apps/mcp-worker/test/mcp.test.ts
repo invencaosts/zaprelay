@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { evolutionConfig } from "../src/env";
+import { whatsappApiConfig } from "../src/env";
 import { createZapRelayServer } from "../src/mcp";
 import { testEnv } from "./fixtures";
 
@@ -40,19 +40,19 @@ describe("servidor MCP", () => {
     });
   });
 
-  it("envia o texto usando o destino vindo apenas do ambiente", async () => {
+  it("envia apenas o texto; o destino pertence ao serviço WhatsApp", async () => {
     const { client, sender } = await connect();
     const result = await client.callTool({ name: "enviar_whatsapp", arguments: { texto: "Bom dia" } });
 
     expect(result.isError).not.toBe(true);
     expect(sender).toHaveBeenCalledOnce();
     expect(sender).toHaveBeenCalledWith(
-      expect.objectContaining({ targetNumber: "5571999999999", instanceName: "pessoal" }),
+      expect.objectContaining({ apiUrl: "http://whatsapp.test" }),
       "Bom dia",
     );
   });
 
-  it("rejeita texto vazio antes de chamar a Evolution", async () => {
+  it("rejeita texto vazio antes de chamar o serviço WhatsApp", async () => {
     const { client, sender } = await connect();
     const result = await client.callTool({ name: "enviar_whatsapp", arguments: { texto: "   " } });
     expect(result.isError).toBe(true);
@@ -60,7 +60,7 @@ describe("servidor MCP", () => {
   });
 
   it("não devolve detalhes de erro inesperado nem segredos", async () => {
-    const secret = testEnv().EVOLUTION_API_KEY;
+    const secret = testEnv().WHATSAPP_API_KEY;
     const sender = vi.fn(async () => { throw new Error(`falha interna: ${secret}`); });
     const { client } = await connect(sender);
     const result = await client.callTool({ name: "enviar_whatsapp", arguments: { texto: "Teste" } });
@@ -71,9 +71,9 @@ describe("servidor MCP", () => {
     expect(serialized).toContain("Não foi possível enviar a mensagem");
   });
 
-  it("valida o número fixo no ambiente", () => {
-    expect(() => evolutionConfig(testEnv({ WHATSAPP_TARGET_NUMBER: "+55 71 99999-9999" }))).toThrow(
-      "10 a 15 dígitos",
+  it("valida a URL do serviço", () => {
+    expect(() => whatsappApiConfig(testEnv({ WHATSAPP_API_URL: "ftp://whatsapp.test" }))).toThrow(
+      "HTTP ou HTTPS",
     );
   });
 });

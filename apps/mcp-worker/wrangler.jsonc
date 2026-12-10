@@ -6,11 +6,8 @@
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "vars": {
     "MCP_RESOURCE": "https://zaprelay-mcp.seusubdominio.workers.dev/mcp",
-    "EVOLUTION_API_URL": "https://SUA-EVOLUTION.run.app",
-    "EVOLUTION_INSTANCE_NAME": "pessoal",
-    "EVOLUTION_READY_ATTEMPTS": "8",
-    "EVOLUTION_READY_INTERVAL_MS": "1500",
-    "EVOLUTION_TIMEOUT_MS": "15000"
+    "WHATSAPP_API_URL": "https://SEU-WHATSAPP-SERVICE.run.app",
+    "WHATSAPP_API_TIMEOUT_MS": "120000"
   },
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "SUBSTITUA_PELO_ID_DO_KV" }],
   "observability": { "enabled": true }

@@ -7,10 +7,6 @@
   "vars": {
     "APP_ENV": "development",
     "MCP_RESOURCE": "http://localhost:8787/mcp",
-    "EVOLUTION_API_URL": "http://localhost:8080",
-    "EVOLUTION_INSTANCE_NAME": "pessoal",
-    "EVOLUTION_READY_ATTEMPTS": "8",
-    "EVOLUTION_READY_INTERVAL_MS": "750",
-    "EVOLUTION_TIMEOUT_MS": "10000"
+    "WHATSAPP_API_TIMEOUT_MS": "120000"
   }
 }

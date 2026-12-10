@@ -1,52 +1,45 @@
-# Deploy do ZapRelay
+# Deploy do ZapRelay com Baileys
 
-Este guia publica a Evolution API no Google Cloud Run e o MCP no Cloudflare
-Workers. Execute os comandos na raiz do repositório. Eles criam recursos que
+Este roteiro publica o serviço Baileys no Google Cloud Run, persiste a sessão
+cifrada no Cloudflare R2 e publica o MCP no Cloudflare Workers. Esses recursos
 podem gerar cobrança.
 
-## 1. Pré-requisitos
+## 1. Preparar o ambiente
 
-Instale o [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) e rode
-`npm install` para disponibilizar o Wrangler do projeto. Abra uma sessão Bash,
-mantenha-a durante todo o guia e autentique as CLIs:
+Instale o [Google Cloud CLI](https://cloud.google.com/sdk/docs/install), use
+Node.js 24 e autentique as duas plataformas:
 
 ```bash
-bash
 gcloud auth login
 npx wrangler login
+bash
 ```
 
-Você também precisa de:
-
-- um projeto Google Cloud com faturamento habilitado;
-- PostgreSQL externo acessível pelo Cloud Run;
-- Redis externo acessível pelo Cloud Run;
-- as URIs completas dos dois serviços, com TLS quando o provedor oferecer;
-- uma conta Cloudflare com Workers e KV disponíveis.
-
-Este projeto não cria PostgreSQL nem Redis. Verifique preço, persistência e
-limites do provedor escolhido antes de continuar. A franquia do Cloud Run não
-garante custo total zero.
-
-Defina identificadores sem reutilizar variáveis do sistema:
+Execute os próximos comandos na raiz do repositório e defina:
 
 ```bash
-export GCP_PROJECT_ID="seu-projeto"
+export GCP_PROJECT_ID="zaprelay"
 export GCP_REGION="us-central1"
-export GCP_SERVICE="zaprelay-evolution"
+export GCP_SERVICE="zaprelay-whatsapp"
 export GCP_AR_REPOSITORY="zaprelay"
-export GCP_SESSION_BUCKET="zaprelay-sessions-seu-sufixo-unico"
+export GCP_IMAGE="$GCP_REGION-docker.pkg.dev/$GCP_PROJECT_ID/$GCP_AR_REPOSITORY/whatsapp:0.2.0"
 export GCP_RUN_SA_NAME="zaprelay-run"
 export GCP_RUN_SA="$GCP_RUN_SA_NAME@$GCP_PROJECT_ID.iam.gserviceaccount.com"
-
 gcloud config set project "$GCP_PROJECT_ID"
 ```
 
-O nome do bucket é global. Troque `seu-sufixo-unico` se já estiver em uso.
+## 2. Criar o armazenamento R2
 
-## 2. Preparar o Google Cloud
+No painel Cloudflare, habilite R2 e crie um bucket privado chamado
+`zaprelay-sessions`. Crie um token S3 limitado à leitura e gravação desse bucket
+e guarde o endpoint, Access Key ID e Secret Access Key.
 
-Ative as APIs e crie o repositório de imagens:
+O R2 recebe somente o snapshot cifrado. A chave AES fica no Secret Manager da
+GCP. O serviço usa gravações condicionais para impedir que uma instância
+atrasada sobrescreva estado mais novo. Consulte as
+[operações condicionais](https://developers.cloudflare.com/r2/api/s3/conditional-operations/).
+
+## 3. Preparar o Google Cloud
 
 ```bash
 gcloud services enable \
@@ -54,7 +47,6 @@ gcloud services enable \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
   secretmanager.googleapis.com \
-  storage.googleapis.com \
   --project "$GCP_PROJECT_ID"
 
 gcloud artifacts repositories create "$GCP_AR_REPOSITORY" \
@@ -62,37 +54,17 @@ gcloud artifacts repositories create "$GCP_AR_REPOSITORY" \
   --location "$GCP_REGION" \
   --repository-format docker \
   --description "ZapRelay container images"
-```
 
-Crie o bucket privado que guardará a sessão do WhatsApp:
-
-```bash
-gcloud storage buckets create "gs://$GCP_SESSION_BUCKET" \
-  --project "$GCP_PROJECT_ID" \
-  --location "$GCP_REGION" \
-  --uniform-bucket-level-access \
-  --public-access-prevention
-```
-
-Crie uma conta de serviço exclusiva e dê acesso somente ao bucket dela:
-
-```bash
 gcloud iam service-accounts create "$GCP_RUN_SA_NAME" \
   --project "$GCP_PROJECT_ID" \
   --display-name "ZapRelay Cloud Run"
-
-gcloud storage buckets add-iam-policy-binding "gs://$GCP_SESSION_BUCKET" \
-  --member "serviceAccount:$GCP_RUN_SA" \
-  --role roles/storage.objectUser
 ```
 
-A conta de serviço dedicada e permissões mínimas seguem a orientação de
-[identidade de serviço do Cloud Run](https://cloud.google.com/run/docs/securing/service-identity).
+Se um recurso já existir, confirme que pertence ao projeto e continue.
 
-## 3. Criar os segredos
+## 4. Criar os secrets
 
-Use o helper abaixo na sessão Bash já aberta. Os valores são lidos sem aparecer
-na tela nem no histórico:
+Use o helper para evitar valores na tela e no histórico:
 
 ```bash
 create_zaprelay_secret() {
@@ -108,20 +80,23 @@ create_zaprelay_secret() {
   unset zaprelay_secret_value
 }
 
-create_zaprelay_secret zaprelay-evolution-api-key "Chave longa da Evolution"
-create_zaprelay_secret zaprelay-database-uri "URI completa do PostgreSQL"
-create_zaprelay_secret zaprelay-redis-uri "URI completa do Redis"
+create_zaprelay_secret zaprelay-whatsapp-api-key "WHATSAPP_API_KEY"
+create_zaprelay_secret zaprelay-target-number "Número com DDI e DDD, somente dígitos"
+create_zaprelay_secret zaprelay-session-encryption-key "SESSION_ENCRYPTION_KEY base64"
+create_zaprelay_secret zaprelay-r2-access-key-id "R2 Access Key ID"
+create_zaprelay_secret zaprelay-r2-secret-access-key "R2 Secret Access Key"
 ```
 
-Use na primeira pergunta a mesma `EVOLUTION_API_KEY` do seu `.env` local se
-quiser continuar usando os scripts sem trocar a chave. Depois, autorize a conta
-do Cloud Run a ler somente esses segredos:
+Use os valores do `.env` local para os três primeiros se quiser manter o
+cliente local compatível. Autorize a conta do Cloud Run:
 
 ```bash
 for zaprelay_secret_name in \
-  zaprelay-evolution-api-key \
-  zaprelay-database-uri \
-  zaprelay-redis-uri
+  zaprelay-whatsapp-api-key \
+  zaprelay-target-number \
+  zaprelay-session-encryption-key \
+  zaprelay-r2-access-key-id \
+  zaprelay-r2-secret-access-key
 do
   gcloud secrets add-iam-policy-binding "$zaprelay_secret_name" \
     --project "$GCP_PROJECT_ID" \
@@ -130,107 +105,65 @@ do
 done
 ```
 
-Veja os detalhes de integração na documentação de
-[segredos do Cloud Run](https://cloud.google.com/run/docs/configuring/services/secrets).
+## 5. Construir e publicar o serviço
 
-## 4. Publicar a Evolution no Cloud Run
-
-Crie um arquivo de produção ignorado pelo Git:
+Crie um arquivo ignorado pelo Git e preencha `R2_ENDPOINT` e `R2_BUCKET`:
 
 ```bash
 cp infra/cloud-run/env.example.yaml .env.cloud-run.yaml
-```
 
-Edite `.env.cloud-run.yaml` e use temporariamente
-`SERVER_URL: https://placeholder.invalid`. Não coloque segredos nesse arquivo.
-
-Construa a imagem:
-
-```bash
-gcloud builds submit infra/cloud-run \
+gcloud builds submit . \
   --project "$GCP_PROJECT_ID" \
-  --tag "$GCP_REGION-docker.pkg.dev/$GCP_PROJECT_ID/$GCP_AR_REPOSITORY/evolution:2.3.8"
+  --config infra/cloud-run/cloudbuild.yaml \
+  --substitutions "_IMAGE=$GCP_IMAGE"
 ```
 
-Em projetos novos, o Cloud Build pode não ter permissão de escrita no Artifact
-Registry. Se o build retornar `PERMISSION_DENIED`, identifique no erro a conta
-de serviço usada pelo build e conceda a ela `Artifact Registry Writer` somente
-no repositório `zaprelay`. Consulte as
-[mudanças da conta de serviço do Cloud Build](https://cloud.google.com/build/docs/cloud-build-service-account-updates).
-
-Faça o primeiro deploy:
+Faça o deploy:
 
 ```bash
 gcloud run deploy "$GCP_SERVICE" \
   --project "$GCP_PROJECT_ID" \
   --region "$GCP_REGION" \
-  --image "$GCP_REGION-docker.pkg.dev/$GCP_PROJECT_ID/$GCP_AR_REPOSITORY/evolution:2.3.8" \
+  --image "$GCP_IMAGE" \
   --service-account "$GCP_RUN_SA" \
   --port 8080 \
   --min 0 \
   --max 1 \
   --concurrency 1 \
   --memory 1Gi \
-  --timeout 60 \
+  --timeout 300 \
   --env-vars-file .env.cloud-run.yaml \
-  --update-secrets AUTHENTICATION_API_KEY=zaprelay-evolution-api-key:1,DATABASE_CONNECTION_URI=zaprelay-database-uri:1,CACHE_REDIS_URI=zaprelay-redis-uri:1 \
-  --add-volume mount-path=/evolution/instances,type=cloud-storage,bucket="$GCP_SESSION_BUCKET",readonly=false \
+  --update-secrets WHATSAPP_API_KEY=zaprelay-whatsapp-api-key:1,WHATSAPP_TARGET_NUMBER=zaprelay-target-number:1,SESSION_ENCRYPTION_KEY=zaprelay-session-encryption-key:1,R2_ACCESS_KEY_ID=zaprelay-r2-access-key-id:1,R2_SECRET_ACCESS_KEY=zaprelay-r2-secret-access-key:1 \
   --allow-unauthenticated
 ```
 
-O endpoint precisa ser público porque o Worker ainda não gera um token de
-identidade Google. As rotas administrativas e de envio continuam protegidas
-pela chave da Evolution.
-
-Capture a URL real e atualize `SERVER_URL`:
+O endpoint é público para que o Worker o alcance, mas sessão e envio exigem a
+chave compartilhada. Capture a URL e confira a saúde:
 
 ```bash
 export GCP_RUN_URL="$(gcloud run services describe "$GCP_SERVICE" \
   --project "$GCP_PROJECT_ID" \
   --region "$GCP_REGION" \
   --format 'value(status.url)')"
-
-gcloud run services update "$GCP_SERVICE" \
-  --project "$GCP_PROJECT_ID" \
-  --region "$GCP_REGION" \
-  --update-env-vars "SERVER_URL=$GCP_RUN_URL"
+curl "$GCP_RUN_URL/health"
 ```
 
-O volume usa Cloud Storage FUSE, que não oferece todas as garantias POSIX nem
-controle de lock. Por isso o serviço usa concorrência e máximo de instâncias
-iguais a 1. Ainda assim, valide a sessão após reinicializações. Consulte as
-[limitações do volume](https://cloud.google.com/run/docs/configuring/services/cloud-storage-volume-mounts).
-
-## 5. Conectar e validar o WhatsApp remoto
-
-Informe a mesma chave cadastrada no Secret Manager apenas na sessão atual:
+## 6. Parear e validar a sessão remota
 
 ```bash
-read -rsp "Chave da Evolution: " ZAPRELAY_EVOLUTION_KEY
+read -rsp "WHATSAPP_API_KEY: " ZAPRELAY_WHATSAPP_KEY
 printf '\n'
-EVOLUTION_API_URL="$GCP_RUN_URL" \
-EVOLUTION_API_KEY="$ZAPRELAY_EVOLUTION_KEY" \
-npm run evolution:setup
-unset ZAPRELAY_EVOLUTION_KEY
+WHATSAPP_API_URL="$GCP_RUN_URL" \
+WHATSAPP_API_KEY="$ZAPRELAY_WHATSAPP_KEY" \
+npm run whatsapp:connect
+unset ZAPRELAY_WHATSAPP_KEY
 ```
 
-Escaneie `.local/whatsapp-qr.png` e consulte o estado:
+Escaneie `.local/whatsapp-qr.png`. Para consultar o estado, repita com
+`npm run whatsapp:status`. Depois deixe o Cloud Run escalar a zero e consulte
+novamente. Continue somente se ele recuperar a sessão do R2 sem outro QR Code.
 
-```bash
-read -rsp "Chave da Evolution: " ZAPRELAY_EVOLUTION_KEY
-printf '\n'
-EVOLUTION_API_URL="$GCP_RUN_URL" \
-EVOLUTION_API_KEY="$ZAPRELAY_EVOLUTION_KEY" \
-npm run evolution:status
-unset ZAPRELAY_EVOLUTION_KEY
-```
-
-O estado esperado é `open`. Deixe o serviço sem tráfego até escalar a zero e
-repita a consulta. Continue somente se ele reconectar sem pedir outro QR Code.
-
-## 6. Publicar o MCP no Cloudflare Workers
-
-Crie o KV do OAuth e deixe o Wrangler atualizar o binding no arquivo:
+## 7. Publicar o MCP
 
 ```bash
 npx wrangler kv namespace create OAUTH_KV \
@@ -239,64 +172,38 @@ npx wrangler kv namespace create OAUTH_KV \
   --config apps/mcp-worker/wrangler.jsonc
 ```
 
-Em `apps/mcp-worker/wrangler.jsonc`, ajuste:
-
-- `EVOLUTION_API_URL` para o valor de `GCP_RUN_URL`;
-- `MCP_RESOURCE` para
-  `https://zaprelay-mcp.SEU_SUBDOMINIO.workers.dev/mcp`.
-
-A flag `global_fetch_strictly_public` já está habilitada para a descoberta
-OAuth. Veja o fluxo oficial de
-[autorização MCP na Cloudflare](https://developers.cloudflare.com/agents/model-context-protocol/protocol/authorization/).
-
-Faça um deploy inicial e cadastre os segredos de produção. Cada comando pede o
-valor de forma interativa:
+Em `apps/mcp-worker/wrangler.jsonc`, ajuste `WHATSAPP_API_URL` para
+`GCP_RUN_URL` e `MCP_RESOURCE` para a URL final do Worker terminada em `/mcp`.
 
 ```bash
-npx wrangler deploy --config apps/mcp-worker/wrangler.jsonc
-
-npx wrangler secret put EVOLUTION_API_KEY --config apps/mcp-worker/wrangler.jsonc
-npx wrangler secret put WHATSAPP_TARGET_NUMBER --config apps/mcp-worker/wrangler.jsonc
+npx wrangler secret put WHATSAPP_API_KEY --config apps/mcp-worker/wrangler.jsonc
 npx wrangler secret put ADMIN_EMAIL --config apps/mcp-worker/wrangler.jsonc
 npx wrangler secret put ADMIN_PASSWORD --config apps/mcp-worker/wrangler.jsonc
+npm run deploy:mcp
 ```
 
-Use o número somente com dígitos, incluindo DDI e DDD. Use uma senha aleatória
-e exclusiva para `ADMIN_PASSWORD`. Confira a saúde do Worker:
+Use a mesma `WHATSAPP_API_KEY` do Cloud Run. Teste `/health` e configure rate
+limiting para `POST /authorize`.
 
-```bash
-curl "https://zaprelay-mcp.SEU_SUBDOMINIO.workers.dev/health"
-```
+## 8. Conectar ao ChatGPT
 
-Configure também uma regra de rate limiting para `POST /authorize` no painel
-da Cloudflare.
+Adicione um servidor MCP personalizado no ChatGPT, usando a URL HTTPS terminada
+em `/mcp` e OAuth. Os menus e a disponibilidade dependem da conta e das
+políticas do workspace. Confira o domínio antes de informar `ADMIN_EMAIL` e
+`ADMIN_PASSWORD`.
 
-## 7. Conectar ao ChatGPT
+Faça um envio controlado. Se houver timeout depois que o POST começou, não
+repita automaticamente: a mensagem pode ter sido entregue.
 
-No ChatGPT Web, procure a área de Plugins ou conectores MCP, clique em adicionar
-um servidor MCP personalizado e informe:
+## Checklist
 
-- nome: `ZapRelay`;
-- URL: `https://zaprelay-mcp.SEU_SUBDOMINIO.workers.dev/mcp`;
-- autenticação: OAuth.
+- `/health` do Cloud Run responde;
+- novo pareamento foi salvo no R2;
+- sessão volta depois de scale-to-zero;
+- `/health` do Worker responde e `/mcp` exige OAuth;
+- ferramenta recebe somente texto;
+- número, chaves, QR Code e snapshot estão fora do Git.
 
-Os nomes dos menus e a disponibilidade dependem da conta e das políticas do
-workspace. O fluxo esperado abre a página do ZapRelay; confira o domínio do
-cliente, entre com `ADMIN_EMAIL` e `ADMIN_PASSWORD` e autorize a ferramenta.
-Consulte o [guia de servidor MCP personalizado do ChatGPT](https://developers.openai.com/api/docs/guides/custom-mcp-server).
-
-Faça primeiro um envio controlado para o número fixo. Se houver timeout depois
-que o POST de envio começou, não repita automaticamente: o resultado pode ser
-ambíguo e uma segunda tentativa pode duplicar a mensagem.
-
-## 8. Checklist final
-
-- Evolution responde pela URL do Cloud Run;
-- a instância volta para `open` depois de scale-to-zero;
-- PostgreSQL, Redis e bucket persistem entre revisões;
-- `/health` do Worker responde;
-- o OAuth aceita somente o proprietário;
-- a ferramenta expõe somente o texto, sem parâmetro de destinatário;
-- segredos, QR Code, número e arquivos de produção continuam fora do Git.
-
-Referências adicionais: [comandos do KV](https://developers.cloudflare.com/kv/reference/kv-commands/#kv-namespace-create), [Artifact Registry](https://cloud.google.com/sdk/gcloud/reference/artifacts/repositories/create) e [criação de buckets](https://cloud.google.com/sdk/gcloud/reference/storage/buckets/create).
+O pareamento mantém uma requisição SSE aberta para conservar CPU no Cloud Run.
+Consulte o [contrato do container](https://cloud.google.com/run/docs/container-contract)
+e a [autorização MCP da Cloudflare](https://developers.cloudflare.com/agents/model-context-protocol/protocol/authorization/).
