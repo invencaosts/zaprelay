@@ -1,4 +1,12 @@
-import { Browsers, DisconnectReason, makeWASocket, type ConnectionState, type WASocket } from "@whiskeysockets/baileys";
+import {
+  Browsers,
+  DisconnectReason,
+  jidNormalizedUser,
+  makeWASocket,
+  proto,
+  type ConnectionState,
+  type WASocket,
+} from "@whiskeysockets/baileys";
 import pino from "pino";
 import type { AppConfig } from "./config.js";
 import { SessionLease } from "./lease.js";
@@ -14,6 +22,27 @@ export type SocketFactory = (lease: SessionLease) => SocketLike;
 function disconnectCode(update: Partial<ConnectionState>): number | undefined {
   const error = update.lastDisconnect?.error as Error & { output?: { statusCode?: number }; statusCode?: number };
   return error?.output?.statusCode ?? error?.statusCode;
+}
+
+function sameBrazilianNumber(left: string, right: string): boolean {
+  if (!left.startsWith("55") || !right.startsWith("55")) return false;
+  const [longer, shorter] = left.length > right.length ? [left, right] : [right, left];
+  // Brasil: DDI 55 + DDD de 2 dígitos + nono dígito 9 + número de 8 dígitos.
+  return longer.length === 13
+    && shorter.length === 12
+    && longer[4] === "9"
+    && `${longer.slice(0, 4)}${longer.slice(5)}` === shorter;
+}
+
+export function resolveSelfJid(configuredNumber: string, authenticatedId: string | undefined): string {
+  if (!authenticatedId) throw new SessionLoggedOutError();
+  const jid = jidNormalizedUser(authenticatedId);
+  const number = jid.split("@", 1)[0] ?? "";
+  if (!/^\d{10,15}$/.test(number)) throw new Error("A identidade autenticada do WhatsApp não contém um número válido");
+  if (configuredNumber !== number && !sameBrazilianNumber(configuredNumber, number)) {
+    throw new Error("O número configurado não corresponde à conta autenticada do WhatsApp");
+  }
+  return jid;
 }
 
 export class WhatsAppService {
@@ -101,6 +130,48 @@ export class WhatsAppService {
     }
   }
 
+  private async sendOnceAndAwaitServerAck(
+    socket: SocketLike,
+    jid: string,
+    text: string,
+    aborted: Promise<never>,
+  ): Promise<void> {
+    let messageId: string | undefined;
+    const acknowledged = new Set<string>();
+    let resolveAck!: () => void;
+    let ackTimer: NodeJS.Timeout | undefined;
+    const ack = new Promise<void>((resolve) => {
+      resolveAck = resolve;
+    });
+    const onUpdate = (updates: Array<{ key: { id?: string | null }; update: { status?: number | null } }>) => {
+      for (const update of updates) {
+        const id = update.key.id ?? undefined;
+        if (id && (update.update.status ?? 0) >= proto.WebMessageInfo.Status.SERVER_ACK) {
+          acknowledged.add(id);
+          if (id === messageId) resolveAck();
+        }
+      }
+    };
+    socket.ev.on("messages.update", onUpdate);
+    try {
+      const message = await Promise.race([socket.sendMessage(jid, { text }), aborted]);
+      messageId = message?.key.id ?? undefined;
+      if (!messageId) throw new SendResultUnknownError();
+      if (acknowledged.has(messageId)) resolveAck();
+      const timeout = new Promise<never>((_, reject) => {
+        ackTimer = setTimeout(
+          () => reject(new SendResultUnknownError()),
+          Math.min(10_000, this.config.connectTimeoutMs),
+        );
+        ackTimer.unref();
+      });
+      await Promise.race([ack, aborted, timeout]);
+    } finally {
+      if (ackTimer) clearTimeout(ackTimer);
+      socket.ev.off("messages.update", onUpdate);
+    }
+  }
+
   connect(onQr: (qr: string) => void, signal?: AbortSignal): Promise<void> {
     return this.withLease(this.config.pairTimeoutMs, async (lease, operationSignal) => {
       await lease.preparePairing();
@@ -113,30 +184,29 @@ export class WhatsAppService {
   sendText(text: string, signal?: AbortSignal): Promise<void> {
     return this.withLease(this.config.connectTimeoutMs, async (lease, operationSignal) => {
       if (!lease.paired) throw new SessionLoggedOutError();
+      const selfJid = resolveSelfJid(this.config.targetNumber, lease.authState().creds.me?.id);
       const socket = await this.connectSocket(lease, this.config.connectTimeoutMs, () => undefined, operationSignal);
-      let rejectAbort!: (error: Error) => void;
-      const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; });
-      const abortDuringSend = () => {
-        rejectAbort(new Error("O resultado do envio é incerto porque a operação foi interrompida"));
-        void socket.disconnect(new Error("Envio cancelado ou expirado")).catch(() => undefined);
-      };
-      operationSignal.addEventListener("abort", abortDuringSend, { once: true });
+      let abortDuringSend: (() => void) | undefined;
       let sendStarted = false;
       try {
         await lease.renew();
         if (operationSignal.aborted) throw new Error("Operação cancelada antes do envio");
+        let rejectAbort!: (error: Error) => void;
+        const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; });
+        abortDuringSend = () => {
+          rejectAbort(new Error("O resultado do envio é incerto porque a operação foi interrompida"));
+          void socket.disconnect(new Error("Envio cancelado ou expirado")).catch(() => undefined);
+        };
+        operationSignal.addEventListener("abort", abortDuringSend, { once: true });
         // Após esta chamada começar, um erro é ambíguo e o serviço jamais repete o envio.
         sendStarted = true;
-        await Promise.race([
-          socket.sendMessage(`${this.config.targetNumber}@s.whatsapp.net`, { text }),
-          aborted,
-        ]);
+        await this.sendOnceAndAwaitServerAck(socket, selfJid, text, aborted);
         await lease.flush();
       } catch (error) {
         if (sendStarted) throw new SendResultUnknownError();
         throw error;
       } finally {
-        operationSignal.removeEventListener("abort", abortDuringSend);
+        if (abortDuringSend) operationSignal.removeEventListener("abort", abortDuringSend);
         await socket.disconnect(new Error("Envio concluído")).catch(() => undefined);
       }
     }, signal);

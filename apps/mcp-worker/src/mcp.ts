@@ -28,7 +28,7 @@ export function createZapRelayServer(env: Env, sender: WhatsAppSender = sendText
     async ({ texto }) => {
       try {
         await sender(whatsappApiConfig(env), texto);
-        return { content: [{ type: "text" as const, text: "Mensagem enviada para seu WhatsApp." }] };
+        return { content: [{ type: "text" as const, text: "O serviço processou o envio. Confirme a chegada da mensagem no seu WhatsApp." }] };
       } catch (error) {
         const message = error instanceof WhatsAppApiError ? error.message : "Não foi possível enviar a mensagem";
         return {

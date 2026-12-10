@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AppConfig } from "../src/config.js";
 import { SessionLease, sessionStatus } from "../src/lease.js";
 import { SendResultUnknownError, SessionLoggedOutError } from "../src/types.js";
-import { WhatsAppService, type SocketLike } from "../src/whatsapp.js";
+import { resolveSelfJid, WhatsAppService, type SocketLike } from "../src/whatsapp.js";
 import { encryptionKey, MemoryRepository } from "./helpers.js";
 
 function config(repository: MemoryRepository): AppConfig {
@@ -22,8 +22,9 @@ async function paired(repository: MemoryRepository): Promise<void> {
 
 function socketThat(
   emissions: Array<[string, unknown]>,
-  sendMessage: any = vi.fn(async () => ({})),
+  sendMessage: any = vi.fn(async () => ({ key: { id: "message-id" } })),
   disconnect: any = vi.fn(async () => undefined),
+  acknowledge = true,
 ): SocketLike {
   const emitter = new EventEmitter();
   queueMicrotask(() => {
@@ -31,7 +32,15 @@ function socketThat(
   });
   return {
     ev: emitter as unknown as SocketLike["ev"],
-    sendMessage: sendMessage as unknown as SocketLike["sendMessage"],
+    sendMessage: (async (...args: any[]) => {
+      const message = await sendMessage(...args);
+      if (acknowledge && message?.key?.id) {
+        queueMicrotask(() => emitter.emit("messages.update", [{
+          key: { id: message.key.id }, update: { status: 3 },
+        }]));
+      }
+      return message;
+    }) as unknown as SocketLike["sendMessage"],
     disconnect,
   };
 }
@@ -40,7 +49,7 @@ describe("WhatsAppService", () => {
   it("envia uma única vez somente para o destino fixo", async () => {
     const repository = new MemoryRepository();
     await paired(repository);
-    const sendMessage = vi.fn(async () => ({}));
+    const sendMessage = vi.fn(async () => ({ key: { id: "message-id" } }));
     const service = new WhatsAppService(config(repository), () => socketThat([
       ["connection.update", { connection: "open" }],
     ], sendMessage));
@@ -48,6 +57,28 @@ describe("WhatsAppService", () => {
     await service.sendText("lembrete");
     expect(sendMessage).toHaveBeenCalledOnce();
     expect(sendMessage).toHaveBeenCalledWith("5571999999999@s.whatsapp.net", { text: "lembrete" });
+  });
+
+  it("normaliza o JID próprio e aceita somente a variante brasileira do nono dígito", () => {
+    expect(resolveSelfJid("5511987654321", "5511987654321:42@s.whatsapp.net"))
+      .toBe("5511987654321@s.whatsapp.net");
+    expect(resolveSelfJid("5511987654321", "551187654321:7@s.whatsapp.net"))
+      .toBe("551187654321@s.whatsapp.net");
+    expect(() => resolveSelfJid("5511987654321", "551187654320:7@s.whatsapp.net"))
+      .toThrow("não corresponde");
+    expect(() => resolveSelfJid("12025550123", "12025550124:2@s.whatsapp.net"))
+      .toThrow("não corresponde");
+  });
+
+  it("bloqueia número divergente antes de abrir socket ou enviar", async () => {
+    const repository = new MemoryRepository();
+    await paired(repository);
+    const factory = vi.fn(() => socketThat([["connection.update", { connection: "open" }]]));
+    const mismatched = config(repository);
+    mismatched.targetNumber = "5511888888888";
+    const service = new WhatsAppService(mismatched, factory);
+    await expect(service.sendText("não enviar")).rejects.toThrow("não corresponde");
+    expect(factory).not.toHaveBeenCalled();
   });
 
   it("marca logout e exige pareamento explícito antes de reutilizar a sessão", async () => {
@@ -124,7 +155,7 @@ describe("WhatsAppService", () => {
       const pending = persistLease.updateCreds({ platform: "after-send" });
       persistenceRepository.failWrites = true;
       void pending.catch(() => undefined);
-      return {};
+      return { key: { id: "message-id" } };
     });
     const persistenceService = new WhatsAppService(config(persistenceRepository), (lease) => {
       persistLease = lease;
@@ -132,5 +163,18 @@ describe("WhatsAppService", () => {
     });
     await expect(persistenceService.sendText("teste")).rejects.toBeInstanceOf(SendResultUnknownError);
     expect(sent).toHaveBeenCalledOnce();
+  });
+
+  it("não fecha como sucesso antes da confirmação SERVER_ACK", async () => {
+    const repository = new MemoryRepository();
+    await paired(repository);
+    const unacknowledged = vi.fn(async () => ({ key: { id: "message-id" } }));
+    const shortConfig = config(repository);
+    shortConfig.connectTimeoutMs = 50;
+    const service = new WhatsAppService(shortConfig, () => socketThat([
+      ["connection.update", { connection: "open" }],
+    ], unacknowledged, vi.fn(async () => undefined), false));
+    await expect(service.sendText("teste")).rejects.toBeInstanceOf(SendResultUnknownError);
+    expect(unacknowledged).toHaveBeenCalledOnce();
   });
 });
