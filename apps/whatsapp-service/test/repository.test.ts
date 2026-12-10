@@ -70,7 +70,7 @@ describe("repositórios de sessão", () => {
     try {
       const first = new FileSnapshotRepository(path);
       const lease = await SessionLease.acquire(first, encryptionKey, 120_000);
-      await lease.updateCreds({ registered: true });
+      await lease.updateCreds({ me: { id: "5571999999999:1@s.whatsapp.net", name: "ZapRelay" } });
       await lease.release();
       const restarted = new FileSnapshotRepository(path);
       await expect(sessionStatus(restarted, encryptionKey)).resolves.toEqual({ paired: true, busy: false });

@@ -29,7 +29,7 @@ describe("SessionLease", () => {
   it("marca logout e só reinicia credenciais no pareamento explícito", async () => {
     const repository = new MemoryRepository();
     const lease = await SessionLease.acquire(repository, encryptionKey, 120_000);
-    await lease.updateCreds({ registered: true });
+    await lease.updateCreds({ me: { id: "5571999999999:1@s.whatsapp.net", name: "ZapRelay" } });
     await lease.markNeedsPairing();
     await lease.release();
     await expect(sessionStatus(repository, encryptionKey)).resolves.toMatchObject({ paired: false });

@@ -16,7 +16,7 @@ function config(repository: MemoryRepository): AppConfig {
 
 async function paired(repository: MemoryRepository): Promise<void> {
   const lease = await SessionLease.acquire(repository, encryptionKey, 120_000);
-  await lease.updateCreds({ registered: true });
+  await lease.updateCreds({ me: { id: "5571999999999:1@s.whatsapp.net", name: "ZapRelay" } });
   await lease.release();
 }
 
@@ -64,7 +64,7 @@ describe("WhatsAppService", () => {
     const qrs: string[] = [];
     const reconnect = new WhatsAppService(config(repository), () => socketThat([
       ["connection.update", { qr: "new-qr" }],
-      ["creds.update", { registered: true }],
+      ["creds.update", { me: { id: "5571999999999:1@s.whatsapp.net", name: "ZapRelay" } }],
       ["connection.update", { connection: "open" }],
     ]));
     await reconnect.connect((qr) => qrs.push(qr));
@@ -82,7 +82,9 @@ describe("WhatsAppService", () => {
         ? socketThat([["connection.update", { qr: "qr" }], ["connection.update", {
             connection: "close", lastDisconnect: { error: restart, date: new Date() },
           }]])
-        : socketThat([["creds.update", { registered: true }], ["connection.update", { connection: "open" }]]);
+        : socketThat([["creds.update", {
+            me: { id: "5571999999999:1@s.whatsapp.net", name: "ZapRelay" },
+          }], ["connection.update", { connection: "open" }]]);
     });
     await service.connect(() => undefined);
     expect(calls).toBe(2);

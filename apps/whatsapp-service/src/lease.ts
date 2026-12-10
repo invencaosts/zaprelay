@@ -40,7 +40,9 @@ export class SessionLease {
   }
 
   get paired(): boolean {
-    return Boolean(this.auth.creds.registered && !this.snapshot.needsPairing);
+    // Baileys 7 usa creds.me.id para decidir entre login e novo registro no fluxo por QR.
+    // `registered` é atualizado por outros fluxos e pode continuar false após um QR válido.
+    return Boolean(this.auth.creds.me?.id && !this.snapshot.needsPairing);
   }
 
   private enqueue(action: () => Promise<void>): Promise<void> {
@@ -163,8 +165,9 @@ export class SessionLease {
 
 export async function sessionStatus(repository: SnapshotRepository, encryptionKey: Buffer) {
   const current = await repository.read();
+  const auth = current ? decryptAuth(current.snapshot.auth, encryptionKey) : null;
   return {
-    paired: Boolean(current && !current.snapshot.needsPairing && decryptAuth(current.snapshot.auth, encryptionKey).creds.registered),
+    paired: Boolean(current && !current.snapshot.needsPairing && auth?.creds.me?.id),
     busy: Boolean(current && current.snapshot.lease.expiresAt > Date.now()),
   };
 }
